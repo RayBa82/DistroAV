@@ -647,7 +647,8 @@ void *ndi_source_thread(void *data)
 		auto now = std::chrono::steady_clock::now();
 		if (now - web_control_last_poll >= web_control_poll_interval) {
 			web_control_last_poll = now;
-			update_web_control_url(s, ndi_receiver);
+			// DEAKTIVIERT: stuerzt mit NDI 6.4.0.2 ab (recv_get_web_control liefert Muell)
+			// update_web_control_url(s, ndi_receiver);
 		}
 
 		//
