@@ -16,6 +16,7 @@
 ******************************************************************************/
 
 #include "plugin-main.h"
+#include "framesync-clock.h"
 #include "sync-debug.h"
 #include "ndi-finder.h"
 #include "ndi-ptz.h"
@@ -28,6 +29,7 @@
 #include <QDesktopServices>
 #include <QUrl>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <optional>
@@ -127,6 +129,7 @@ typedef struct ndi_source_t {
 	uint32_t height;
 
 	uint64_t last_frame_timestamp;
+	volatile bool video_deactivated; // set by any thread, for the frame sync's FrameSyncVideoClock
 } ndi_source_t;
 
 static void property_dialog_destroyed(void *param)
@@ -292,7 +295,9 @@ obs_properties_t *ndi_source_getproperties(void *data)
 	obs_property_list_add_int(sync_modes, obs_module_text("NDIPlugin.SyncMode.NDISourceTimecode"),
 				  PROP_SYNC_NDI_SOURCE_TIMECODE);
 
-	obs_properties_add_bool(props, PROP_FRAMESYNC, obs_module_text("NDIPlugin.NDIFrameSync"));
+	obs_property_t *framesync =
+		obs_properties_add_bool(props, PROP_FRAMESYNC, obs_module_text("NDIPlugin.NDIFrameSync"));
+	obs_property_set_long_description(framesync, obs_module_text("NDIPlugin.NDIFrameSync.Description"));
 
 	obs_properties_add_bool(props, PROP_HW_ACCEL, obs_module_text("NDIPlugin.SourceProps.HWAccel"));
 
@@ -376,6 +381,7 @@ void deactivate_source_output_video_texture(ndi_source_t *source)
 	source->height = 0;
 	obs_log(LOG_DEBUG, "'%s' deactivate_source_output_video_texture(…)", obs_source_get_name(source->obs_source));
 	obs_source_output_video(source->obs_source, NULL);
+	os_atomic_set_bool(&source->video_deactivated, true);
 }
 
 void process_empty_frame(ndi_source_t *source)
@@ -544,8 +550,13 @@ void *ndi_source_thread(void *data)
 	NDIlib_audio_frame_v3_t audio_frame;
 	NDIlib_frame_type_e frame_received = NDIlib_frame_type_none;
 
-	int64_t timestamp_audio = 0;
 	int64_t timestamp_video = 0;
+	FrameSyncAudioClock audio_clock;
+	static const float silence[FrameSyncAudioClock::BLOCK_FRAMES] = {};
+	int audio_channels = 0;      // of the last block from the frame sync
+	bool ever_connected = false; // this ndi_receiver
+	FrameSyncVideoClock video_clock;
+	NDIlib_video_frame_v2_t last_video_frame;
 
 	const auto web_control_poll_interval = std::chrono::seconds(1);
 	auto web_control_last_poll = std::chrono::steady_clock::time_point{};
@@ -672,6 +683,7 @@ void *ndi_source_thread(void *data)
 				obs_source_name);
 
 			ndi_receiver = ndiLib->recv_create_v3(&recv_desc);
+			ever_connected = false;
 			// Poll the new receiver's Web Control URL as soon as it connects
 			web_control_last_poll = {};
 			web_control_last_url.reset();
@@ -730,8 +742,6 @@ void *ndi_source_thread(void *data)
 			}
 
 			if (s->config.framesync_enabled) {
-				timestamp_audio = 0;
-				timestamp_video = 0;
 				obs_log(LOG_DEBUG,
 					"'%s' ndi_source_thread: +ndi_frame_sync = ndiLib->framesync_create(ndi_receiver)",
 					obs_source_name);
@@ -749,6 +759,8 @@ void *ndi_source_thread(void *data)
 						obs_source_name, recv_desc.source_to_connect_to.p_ndi_name);
 					break;
 				}
+			} else {
+				audio_clock = {}; // OBS gets the sender's timestamps from now on
 			}
 		}
 		//
@@ -759,8 +771,12 @@ void *ndi_source_thread(void *data)
 		// Now that we have a stable usable ndi_receiver,
 		// check if there are any connections.
 		// If not then micro-pause and restart the loop.
+		// A frame sync still has sound to play and returns silence and its last frame after that. Pausing it would turn
+		// the shortest loss of the connection into a gap of at least 100 ms.
 		//
-		if (ndiLib->recv_get_no_connections(ndi_receiver) == 0) {
+		const bool connected = ndiLib->recv_get_no_connections(ndi_receiver) != 0;
+		ever_connected |= connected;
+		if (!connected) {
 #if 0
 			obs_log(LOG_DEBUG,
 				"'%s' ndi_source_thread: No connection; sleep and restart loop",
@@ -768,16 +784,18 @@ void *ndi_source_thread(void *data)
 #endif
 			process_empty_frame(s);
 
-			// This will also slow down the shutdown of OBS when no NDI feed is received.
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
-			continue;
+			if (!ndi_frame_sync) {
+				// This will also slow down the shutdown of OBS when no NDI feed is received.
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				continue;
+			}
 		}
 
 		//
 		// Web Control URL: polled because the sender can publish or change it at any time after connecting
 		//
 		auto now = std::chrono::steady_clock::now();
-		if (now - web_control_last_poll >= web_control_poll_interval) {
+		if (connected && now - web_control_last_poll >= web_control_poll_interval) {
 			web_control_last_poll = now;
 			poll_web_control_url(s, ndi_receiver, web_control_last_url);
 		}
@@ -791,8 +809,8 @@ void *ndi_source_thread(void *data)
 			s->config.tally2.on_preview,
 			s->config.tally2.on_program);
 #endif
-		if ((config->TallyPreviewEnabled && s->config.tally.on_preview != tally.on_preview) ||
-		    (config->TallyProgramEnabled && s->config.tally.on_program != tally.on_program)) {
+		if (connected && ((config->TallyPreviewEnabled && s->config.tally.on_preview != tally.on_preview) ||
+				  (config->TallyProgramEnabled && s->config.tally.on_program != tally.on_program))) {
 			tally.on_preview = s->config.tally.on_preview;
 			tally.on_program = s->config.tally.on_program;
 			obs_log(LOG_INFO, "'%s': Tally status : on_preview=%d, on_program=%d", obs_source_name,
@@ -822,42 +840,96 @@ void *ndi_source_thread(void *data)
 			//
 			// AUDIO
 			//
-			audio_frame = {};
-			uint64_t t0 = os_gettime_ns();
-			ndiLib->framesync_capture_audio_v2(
-				ndi_frame_sync, &audio_frame,
-				0,     // "The desired sample rate. 0 to get the source value."
-				0,     // "The desired channel count. 0 to get the source value."
-				1024); // "The desired sample count. 0 to get the source value."
-			uint64_t t1 = os_gettime_ns();
-
-			// Note: "This function will always return data immediately, inserting silence if no current audio data is present."
-			if (audio_frame.p_data && (audio_frame.timestamp > timestamp_audio)) {
-				timestamp_audio = audio_frame.timestamp;
-				// obs_log(LOG_DEBUG, "%s: New Audio Frame (Framesync ON): ts=%d tc=%d", obs_source_name, audio_frame.timestamp, audio_frame.timecode);
-				ndi_source_thread_process_audio3(&s->config, &audio_frame, s->obs_source,
-								 &obs_audio_frame);
-				uint64_t t2 = os_gettime_ns();
-				if (s->ndi_receiver_info)
-					s->ndi_receiver_info->receive_audio_frame(t0, t1, t2, audio_frame);
+			// Pull exactly as many samples per second as OBS plays and pass on every block, also silence.
+			// The timestamps of OBS's clock replace those of the sender, which do not fit the resampled audio.
+			//
+			const uint32_t sample_rate = audio_output_get_sample_rate(obs_get_audio());
+			uint64_t receiver_time;
+			// A new receiver has no picture to repeat before its first connection. OBS must not get silence alone then: the
+			// monitoring holds it back while the source has no new picture, and stays late for good after 5 s of that.
+			while (ever_connected &&
+			       audio_clock.nextBlock(os_gettime_ns(), sample_rate,
+						     ndiLib->framesync_audio_queue_depth(ndi_frame_sync),
+						     &receiver_time)) {
+				audio_frame = {};
+				const uint64_t t0 = os_gettime_ns();
+				if (!audio_clock.refilling())
+					ndiLib->framesync_capture_audio_v2(
+						ndi_frame_sync, &audio_frame,
+						(int)sample_rate, // "The desired sample rate. 0 to get the source value."
+						0, // "The desired channel count. 0 to get the source value."
+						FrameSyncAudioClock::BLOCK_FRAMES);
+				const uint64_t t1 = os_gettime_ns();
+				const int64_t sender_timestamp = audio_frame.timestamp; // 0 if silence was inserted
+				// Note: "This function will always return data immediately, inserting silence if no current audio data is present."
+				// Not true for a new frame sync until its first sound. OBS needs that silence, it ignores gaps below 70 ms.
+				const bool gap = !audio_frame.p_data && audio_channels;
+				if (gap) {
+					audio_frame.p_data = (uint8_t *)silence;
+					audio_frame.no_channels = audio_channels;
+					audio_frame.channel_stride_in_bytes = 0; // all channels are the same
+					audio_frame.no_samples = FrameSyncAudioClock::BLOCK_FRAMES;
+					audio_frame.sample_rate = (int)sample_rate;
+				}
+				if (audio_frame.p_data) {
+					audio_channels = audio_frame.no_channels;
+					audio_frame.timestamp = audio_frame.timecode = (int64_t)(receiver_time / 100);
+					// obs_log(LOG_DEBUG, "%s: New Audio Frame (Framesync ON): ts=%d tc=%d", obs_source_name, audio_frame.timestamp, audio_frame.timecode);
+					ndi_source_thread_process_audio3(&s->config, &audio_frame, s->obs_source,
+									 &obs_audio_frame);
+					if (s->config.audio_enabled)
+						audio_clock.handedOn(receiver_time);
+				}
+				// The Network Monitor measures what the sender sends, by the sender's clock
+				if (sender_timestamp && s->ndi_receiver_info) {
+					audio_frame.timestamp = sender_timestamp;
+					s->ndi_receiver_info->receive_audio_frame(t0, t1, os_gettime_ns(), audio_frame);
+				}
+				if (!gap)
+					ndiLib->framesync_free_audio_v2(ndi_frame_sync, &audio_frame);
 			}
-			ndiLib->framesync_free_audio_v2(ndi_frame_sync, &audio_frame);
 
 			//
 			// VIDEO
 			//
 			video_frame = {};
-			t0 = os_gettime_ns();
+			const uint64_t t0 = os_gettime_ns();
 			ndiLib->framesync_capture_video(ndi_frame_sync, &video_frame,
 							NDIlib_frame_format_type_progressive);
-			t1 = os_gettime_ns();
-			if (video_frame.p_data && (video_frame.timestamp > timestamp_video)) {
+			const uint64_t t1 = os_gettime_ns();
+			const bool new_frame = video_frame.p_data && video_frame.timestamp != timestamp_video;
+			if (new_frame) {
 				timestamp_video = video_frame.timestamp;
+				s->last_frame_timestamp = obs_get_video_frame_time();
+			}
+			// OBS drops its waiting frames if the format changes, and resets its clock too if the video is deactivated.
+			const bool deactivated = os_atomic_exchange_bool(&s->video_deactivated, false);
+			if (deactivated || (new_frame && (video_frame.xres != last_video_frame.xres ||
+							  video_frame.yres != last_video_frame.yres ||
+							  video_frame.FourCC != last_video_frame.FourCC)))
+				video_clock = {};
+			if (new_frame)
+				last_video_frame = video_frame;
+			// Same clock as the audio. The sync mode selects the sender's clock that spaces the frames.
+			const int64_t sender_time = s->config.sync_mode == PROP_SYNC_NDI_TIMESTAMP
+							    ? video_frame.timestamp
+							    : video_frame.timecode;
+			const uint64_t spacing = 1000000000ULL * std::max<int>(video_frame.frame_rate_D, 1) /
+						 std::max<int>(video_frame.frame_rate_N, 1);
+			if (video_frame.p_data &&
+			    video_clock.nextFrame(
+				    new_frame, (uint64_t)sender_time * 100, spacing, os_gettime_ns(),
+				    obs_get_video_frame_time(), obs_get_frame_interval_ns(),
+				    obs_source_async_unbuffered(s->obs_source) ? 0 : FrameSyncVideoClock::DELAY_NS,
+				    &receiver_time)) {
+				video_frame.timestamp = video_frame.timecode = (int64_t)(receiver_time / 100);
 				// obs_log(LOG_DEBUG, "%s: New Video Frame (Framesync ON): ts=%d tc=%d", obs_source_name, video_frame.timestamp, video_frame.timecode);
 				ndi_source_thread_process_video2(s, &video_frame, s->obs_source, &obs_video_frame);
-				uint64_t t2 = os_gettime_ns();
-				if (s->ndi_receiver_info)
-					s->ndi_receiver_info->receive_video_frame(t0, t1, t2, video_frame);
+				video_clock.handedOn(obs_get_video_frame_time());
+			}
+			if (new_frame && s->ndi_receiver_info) {
+				video_frame.timestamp = timestamp_video;
+				s->ndi_receiver_info->receive_video_frame(t0, t1, os_gettime_ns(), video_frame);
 			}
 			ndiLib->framesync_free_video(ndi_frame_sync, &video_frame);
 
@@ -890,6 +962,7 @@ void *ndi_source_thread(void *data)
 				// VIDEO
 				//
 				// obs_log(LOG_DEBUG, "%s: New Video Frame (Framesync OFF): ts=%d tc=%d", obs_source_name, video_frame.timestamp, video_frame.timecode);
+				s->last_frame_timestamp = obs_get_video_frame_time();
 				ndi_source_thread_process_video2(s, &video_frame, s->obs_source, &obs_video_frame);
 				uint64_t t2 = os_gettime_ns();
 				ndiLib->recv_free_video_v2(ndi_receiver, &video_frame);
@@ -1020,7 +1093,6 @@ void ndi_source_thread_process_video2(ndi_source_t *source, NDIlib_video_frame_v
 
 	source->width = ndi_video_frame->xres;
 	source->height = ndi_video_frame->yres;
-	source->last_frame_timestamp = obs_get_video_frame_time();
 
 	obs_video_frame->width = ndi_video_frame->xres;
 	obs_video_frame->height = ndi_video_frame->yres;

@@ -103,6 +103,7 @@ target_sources(
     src/network-monitor-dialog.cpp
     src/network-monitor-dialog.h
     src/main-output.h
+    src/framesync-clock.h
     src/ndi-filter.cpp
     src/ndi-finder.h
     src/ndi-finder.cpp
